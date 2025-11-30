@@ -1,5 +1,6 @@
 # src/server/server.py — NOW COLLECTS TRAIN + VAL ACCURACY PER ROUND
 import flwr as fl
+from flwr.server.strategy import DifferentialPrivacyServerSideFixedClipping
 import json
 import time
 from pathlib import Path
@@ -70,10 +71,33 @@ def get_strategy(config):
 
         return {"val_accuracy": val_acc}
 
-    return fl.server.strategy.FedAvg(
+    strategy = fl.server.strategy.FedAvg(
         fraction_fit=config["fl"].get("fraction_fit", 0.25),
         fraction_evaluate=config["fl"].get("fraction_evaluate", 0.2),
         min_fit_clients=2,
         min_available_clients=config["fl"]["num_clients"],
         evaluate_metrics_aggregation_fn=on_evaluate,
     )
+    if "dp" in config:
+        # Calculate expected number of sampled clients per round
+        # DP noise scaling depends on this count
+        total_clients = config["fl"]["num_clients"]
+        fit_fraction = config["fl"].get("fraction_fit", 0.25)
+        num_sampled_clients = int(total_clients * fit_fraction)
+
+        # Ensure we don't pass a value lower than the minimum enforcement
+        num_sampled_clients = max(num_sampled_clients, 2)
+
+        print(f"🔒 Enabling Differential Privacy:")
+        print(f"   - Noise Multiplier: {config['dp']['noise_multiplier']}")
+        print(f"   - Clipping Norm:    {config['dp']['max_grad_norm']}")
+        print(f"   - Sampled Clients:  {num_sampled_clients}")
+
+        strategy = DifferentialPrivacyServerSideFixedClipping(
+            strategy,
+            noise_multiplier=config["dp"]["noise_multiplier"],
+            clipping_norm=config["dp"]["max_grad_norm"],
+            num_sampled_clients=num_sampled_clients
+        )
+
+    return strategy

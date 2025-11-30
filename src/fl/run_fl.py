@@ -9,10 +9,27 @@ import logging
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
+
 def load_config():
-    path = Path(__file__).parents[2] / "configs/default.yaml"
-    with open(path) as f:
-        return yaml.safe_load(f"{f.read()}")
+    # Define paths relative to this file
+    root_dir = Path(__file__).parents[2]
+    default_path = root_dir / "configs/default.yaml"
+    dp_path = root_dir / "configs/dp.yaml"
+
+    # Load default config
+    with open(default_path) as f:
+        config = yaml.safe_load(f.read())
+
+    # Load and merge DP config if it exists
+    if dp_path.exists():
+        with open(dp_path) as f:
+            dp_config = yaml.safe_load(f.read())
+            # Merge 'dp' section into main config
+            if "dp" in dp_config:
+                config["dp"] = dp_config["dp"]
+                log.info("Loaded Differential Privacy configuration.")
+
+    return config
 
 def main():
     config = load_config()
