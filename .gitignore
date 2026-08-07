@@ -211,6 +211,9 @@ data/
 !src/data/
 !src/data/*
 
+# Generated experiment outputs (learning curves, feature cache, checkpoints)
+outputs/
+
 .DS_Store
 /.idea
 /src/data/data

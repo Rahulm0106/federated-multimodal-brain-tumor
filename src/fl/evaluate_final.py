@@ -1,4 +1,5 @@
 # src/fl/evaluate_final.py — FINAL VERSION THAT SAVES TRAIN/VAL/TEST
+import pickle
 import torch
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ import yaml
 import pandas as pd
 
 def load_config():
-    path = Path(__file__).parents[2] / "default.yaml"
+    path = Path(__file__).parents[2] / "configs/default.yaml"
     with open(path) as f:
         return yaml.safe_load(f)
 
@@ -73,7 +74,7 @@ def main():
                 return torch.cat(feats), torch.tensor(labels)
 
             # Train on train set
-            train_feats, train_labels = get_features = get_features_labels(train_df)
+            train_feats, train_labels = get_features_labels(train_df)
             head.fit(train_feats, train_labels)
 
             # Evaluate on all three splits

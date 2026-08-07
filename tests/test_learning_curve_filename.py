@@ -1,30 +1,41 @@
-import os
-import time
+import matplotlib
+matplotlib.use("Agg")  # headless backend for tests
 
-from src.server.server import get_strategy
+from flwr.common import Status, Code, EvaluateRes, ndarrays_to_parameters
+
+from src.server.strategy import MultimodalFedAvg
+
+
+class FakeClientProxy:
+    """Minimal stand-in for flwr's ClientProxy — the strategy only reads `.cid`."""
+
+    def __init__(self, cid: str):
+        self.cid = cid
 
 
 def test_learning_curve_filename_contains_head(tmp_path):
-    out_dir = str(tmp_path)
-    cfg = {
-        "learning_curve_dir": out_dir,
+    config = {
+        "fl": {"num_clients": 2, "learning_curve_dir": str(tmp_path)},
         "client": {"local_classifier": "torch_mlp"},
-        "fl": {"num_clients": 2, "fraction_fit": 1.0, "rounds": 1, "local_epochs": 1},
     }
 
-    strategy = get_strategy(cfg)
+    strategy = MultimodalFedAvg(
+        num_clients=2,
+        initial_parameters=ndarrays_to_parameters([]),
+        config=config,
+        min_fit_clients=1,
+        min_available_clients=1,
+    )
 
-    # call evaluate function to write files
-    metrics = [(10, {"val_accuracy": 0.9}), (10, {"val_accuracy": 0.8})]
-    # call the strategy's metric aggregator (it should write files into out_dir)
-    agg = strategy.evaluate_metrics_aggregation_fn(metrics)
+    status = Status(code=Code.OK, message="")
+    results = [
+        # cid "0" -> CT client (first half), cid "1" -> MRI client (second half)
+        (FakeClientProxy("0"), EvaluateRes(status=status, loss=0.1, num_examples=10, metrics={"val_accuracy": 0.9})),
+        (FakeClientProxy("1"), EvaluateRes(status=status, loss=0.2, num_examples=10, metrics={"val_accuracy": 0.8})),
+    ]
 
-    # allow a short window for ts generated in the code
-    files = os.listdir(out_dir)
-    found = False
-    for f in files:
-        if f.startswith("val_accuracy_torch_mlp_") and f.endswith(".json"):
-            found = True
-            break
+    strategy.aggregate_evaluate(server_round=1, results=results, failures=[])
 
-    assert found, f"Expected a learning-curve file with 'torch_mlp' in the filename but found {files}"
+    names = [f.name for f in tmp_path.iterdir()]
+    assert any(n.startswith("metrics_torch_mlp_") and n.endswith(".json") for n in names), names
+    assert any(n.startswith("learning_curve_torch_mlp_") and n.endswith(".png") for n in names), names
