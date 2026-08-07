@@ -1,5 +1,6 @@
-# src/models/client.py — FINAL FIXED VERSION (WORKS WITH ALL HEADS)
+# src/models/client.py — FINAL FIXED VERSION
 import torch
+import torch.nn as nn
 from sklearn.metrics import accuracy_score
 import flwr as fl
 from pathlib import Path
@@ -19,12 +20,11 @@ class FLClient(fl.client.NumPyClient):
         # Load data
         self.train_loader, self.val_loader, self.test_loader = create_dataloaders(client_id, self.modality)
 
-        # Shared frozen backbone
+        # Shared backbone (and potentially head)
         self.model = MultimodalFLModel(config).to(self.device)
-        self.model.eval()
-
-        # Local head (RF, MLP, etc.)
-        head_name = config["client"].get("local_classifier", "random_forest")
+        
+        # Local head
+        head_name = config["client"].get("local_classifier", "torch_mlp")
         self.local_head = create_head(
             name=head_name,
             in_features=self.model.feature_dim,
@@ -33,70 +33,113 @@ class FLClient(fl.client.NumPyClient):
         )
         self.model.set_local_head(self.local_head)
 
-        # === CRITICAL FIX: Universal fitted flag that works for ALL heads ===
-        self.local_head.is_fitted = False  # We add this attribute ourselves
-
-        # Feature cache
+        # Feature cache (only used for non-differentiable heads)
         self.features_cache_dir = Path("outputs/features_cache")
         self.features_cache_dir.mkdir(parents=True, exist_ok=True)
-        self.train_features_path = self.features_cache_dir / f"client_{client_id}_{modality}_train.pt"
-        self.val_features_path   = self.features_cache_dir / f"client_{client_id}_{modality}_val.pt"
-        self.test_features_path  = self.features_cache_dir / f"client_{client_id}_{modality}_test.pt"
 
     def get_parameters(self, config):
-        return [val.cpu().numpy() for val in self.model.body.state_dict().values()]
+        return [val.cpu().numpy() for val in self.model.state_dict().values()]
 
     def set_parameters(self, parameters):
         if not parameters:
             return
-        state_dict = self.model.body.state_dict()
+        state_dict = self.model.state_dict()
         new_state_dict = {}
         for (name, _), ndarray in zip(state_dict.items(), parameters):
             new_state_dict[name] = torch.tensor(ndarray, device=self.device)
-        self.model.body.load_state_dict(new_state_dict, strict=True)
+        self.model.load_state_dict(new_state_dict, strict=True)
 
     def fit(self, parameters, config):
-        """Receive global backbone — train local head ONLY ONCE (first round)"""
         self.set_parameters(parameters)
-
-        # Train local head only once, the very first time
-        if not self.local_head.is_fitted:
-            print(f"Client {self.client_id} ({self.modality.upper()}) → Training local head (first round)")
-            train_feats, train_labels = self._extract_features(self.train_loader)
-            self.local_head.fit(train_feats, train_labels)
-            self.local_head.is_fitted = True  # Mark as permanently trained
+        
+        # Check if we can train end-to-end (Backbone + Head)
+        if isinstance(self.local_head, nn.Module):
+            self._train_end_to_end()
+        else:
+            self._train_local_head_only()
 
         num_examples = len(self.train_loader.dataset)
         return self.get_parameters({}), num_examples, {}
 
+    def _train_end_to_end(self):
+        """Train the entire model (Backbone + Head) using SGD/Adam"""
+        epochs = self.config["fl"].get("local_epochs", 1)
+        lr = self.config["client"].get("mlp_learning_rate", 0.001)
+        
+        # Optimizer for all parameters that require grad
+        params = self.model.get_gradient_params()
+        if not params:
+            return # Nothing to train
+            
+        optimizer = torch.optim.Adam(params, lr=lr)
+        criterion = nn.CrossEntropyLoss()
+        
+        self.model.train()
+        for epoch in range(epochs):
+            for images, labels in self.train_loader:
+                images, labels = images.to(self.device), labels.to(self.device)
+                optimizer.zero_grad()
+                
+                outputs = self.model(images) # Forward pass through backbone + head
+                loss = criterion(outputs, labels)
+                
+                loss.backward()
+                optimizer.step()
+                
+        print(f"Client {self.client_id} ({self.modality}) trained {epochs} epochs.")
+
+    def _train_local_head_only(self):
+        """Old logic: Extract features, train sklearn head"""
+        # Train local head only once if not fitted
+        if not self.local_head.is_fitted:
+            print(f"Client {self.client_id} ({self.modality}) → Training local head (first round)")
+            train_feats, train_labels = self._extract_features(self.train_loader)
+            self.local_head.fit(train_feats, train_labels)
+
     def evaluate(self, parameters, config):
-        """Use the SAME trained local head — just update backbone"""
         self.set_parameters(parameters)
 
-        # Extract fresh features using the newest global backbone
-        train_feats, train_labels = self._extract_features(self.train_loader)
-        val_feats,   val_labels   = self._extract_features(self.val_loader)
+        self.model.eval()
+        correct = 0
+        total = 0
+        loss_sum = 0.0
+        criterion = nn.CrossEntropyLoss()
 
-        # Safety net (should never trigger)
-        if not self.local_head.is_fitted:
-            print(f"WARNING: Client {self.client_id} head not fitted — fixing now")
-            self.local_head.fit(train_feats, train_labels)
-            self.local_head.is_fitted = True
+        # If head is torch, we can evaluate directly
+        if isinstance(self.local_head, nn.Module):
+            with torch.no_grad():
+                for images, labels in self.val_loader:
+                    images, labels = images.to(self.device), labels.to(self.device)
+                    outputs = self.model(images)
+                    loss = criterion(outputs, labels)
+                    loss_sum += loss.item() * len(labels)
+                    
+                    preds = torch.argmax(outputs, dim=1)
+                    correct += (preds == labels).sum().item()
+                    total += len(labels)
+        else:
+            # Sklearn evaluation
+            train_feats, train_labels = self._extract_features(self.train_loader)
+            val_feats,   val_labels   = self._extract_features(self.val_loader)
+            
+            # Ensure fitted
+            if not self.local_head.is_fitted:
+                self.local_head.fit(train_feats, train_labels)
+                
+            with torch.no_grad():
+                val_preds = self.local_head.predict_class(val_feats)
+                correct = (val_preds == val_labels).sum().item()
+                total = len(val_labels)
+                # Cannot easily compute CE loss for RF/DT
+                loss_sum = 0.0
 
-        with torch.no_grad():
-            train_preds = self.local_head.predict_class(train_feats)
-            val_preds   = self.local_head.predict_class(val_feats)
+        accuracy = correct / total if total > 0 else 0.0
+        loss = loss_sum / total if total > 0 else 0.0
+        
+        print(f"Client {self.client_id:2d} ({self.modality.upper():3s}) | Val Acc: {accuracy:.4f}")
 
-            train_acc = accuracy_score(train_labels.cpu().numpy(), train_preds.cpu().numpy())
-            val_acc   = accuracy_score(val_labels.cpu().numpy(),   val_preds.cpu().numpy())
-
-        gap = train_acc - val_acc
-        print(f"Client {self.client_id:2d} ({self.modality.upper():3s}) | "
-              f"Train: {train_acc:.4f} | Val: {val_acc:.4f} | Gap: {gap:.4f}")
-
-        return 0.0, len(val_labels), {
-            "val_accuracy": float(val_acc),
-            "train_accuracy": float(train_acc)
+        return loss, total, {
+            "val_accuracy": float(accuracy),
         }
 
     def _extract_features(self, loader):
@@ -110,13 +153,3 @@ class FLClient(fl.client.NumPyClient):
                 features_list.append(feats.cpu())
                 labels_list.append(labels)
         return torch.cat(features_list), torch.cat(labels_list)
-
-    def save_features_for_final_eval(self):
-        train_f, train_l = self._extract_features(self.train_loader)
-        val_f,   val_l   = self._extract_features(self.val_loader)
-        test_f,  test_l  = self._extract_features(self.test_loader)
-
-        torch.save({"feats": train_f, "labels": train_l}, self.train_features_path)
-        torch.save({"feats": val_f,   "labels": val_l},   self.val_features_path)
-        torch.save({"feats": test_f,  "labels": test_l},  self.test_features_path)
-        print(f"Saved cached features for client {self.client_id} ({self.modality})")

@@ -2,8 +2,11 @@
 import yaml
 from pathlib import Path
 import flwr as fl
+import torch
 from src.models.client import FLClient
-from src.server.server import get_strategy
+from src.server.strategy import MultimodalFedAvg
+from src.models.multimodal import MultimodalFLModel
+from src.models.local_heads import create_head
 import logging
 
 logging.basicConfig(level=logging.INFO)
@@ -19,7 +22,35 @@ def main():
     log.info("Starting Multimodal FL Simulation")
     log.info(f"  Clients: {config['fl']['num_clients']} | Rounds: {config['fl']['rounds']}")
 
-    strategy = get_strategy(config)
+    # Initialize model to get initial parameters
+    # This ensures both MRI and CT global models start from the same (or valid) state
+    model = MultimodalFLModel(config)
+    
+    # Attach head to include its parameters in the global model
+    head_name = config["client"].get("local_classifier", "torch_mlp")
+    # We need to handle the device for initialization
+    device = torch.device("cpu") 
+    head = create_head(
+        name=head_name, 
+        in_features=model.feature_dim, 
+        cfg=config.get("client", {}),
+        device=device
+    )
+    model.set_local_head(head)
+    
+    initial_parameters = fl.common.ndarrays_to_parameters(
+        [val.cpu().numpy() for val in model.state_dict().values()]
+    )
+
+    strategy = MultimodalFedAvg(
+        num_clients=config["fl"]["num_clients"],
+        initial_parameters=initial_parameters,
+        config=config,
+        fraction_fit=config["fl"].get("fraction_fit", 0.25),
+        fraction_evaluate=config["fl"].get("fraction_evaluate", 0.2),
+        min_fit_clients=2,
+        min_available_clients=config["fl"]["num_clients"],
+    )
 
     # CORRECT CLIENT MAPPING
     def client_fn(cid: str):
@@ -50,11 +81,6 @@ def main():
     else:
         log.warning("No validation accuracy recorded!")
         final_val_acc = 0.0
-
-    # Also print train accuracy if available
-    if "train_accuracy" in hist.metrics_centralized and hist.metrics_centralized["train_accuracy"]:
-        final_train_acc = hist.metrics_centralized["train_accuracy"][-1][1]
-        log.info(f"FINAL TRAIN ACCURACY:     {final_train_acc:.4f}")
 
     log.info("Run 'python main.py eval' to get FINAL TEST accuracy on held-out test set")
 

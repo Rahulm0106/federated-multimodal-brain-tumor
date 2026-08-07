@@ -1,7 +1,7 @@
 # default.yaml — FULLY COMPATIBLE WITH YOUR local_heads.py
 model:
   pretrained: true
-  freeze_body: true
+  freeze_body: false
   backbone: mobilenet_v3_small
   feature_dim: 576
 
@@ -16,7 +16,7 @@ fl:
 # ──────────────────────────────── LOCAL HEAD CONFIG ────────────────────────────────
 client:
   # ←←← CHANGE THIS ONE LINE TO SWITCH HEAD
-  local_classifier: mlp           # Options: random_forest | mlp | decision_tree | linear
+  local_classifier: torch_mlp           # Options: torch_mlp | random_forest | mlp | decision_tree
 
   # ───── Random Forest settings (used when local_classifier: random_forest)
   rf_n_estimators: 200

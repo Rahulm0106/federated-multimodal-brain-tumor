@@ -1,5 +1,6 @@
 # src/models/local_heads.py
 import torch
+import torch.nn as nn
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.tree import DecisionTreeClassifier
@@ -12,7 +13,7 @@ class RandomForestHead:
         self.rf = RandomForestClassifier(
             n_estimators=n_estimators,
             max_depth=max_depth,
-            max_samples=max_samples,      # ← Critical: prevents overfitting + speeds up
+            max_samples=max_samples,
             random_state=random_state,
             n_jobs=-1,
             warm_start=False
@@ -23,7 +24,6 @@ class RandomForestHead:
         X = features.detach().cpu().numpy()
         y = labels.cpu().numpy().ravel()
 
-        # Optional: subsample if too big (robustness)
         if len(X) > 5000:
             idx = np.random.choice(len(X), 5000, replace=False)
             X, y = X[idx], y[idx]
@@ -82,11 +82,41 @@ class SklearnMLPHead:
         return torch.from_numpy(self.mlp.predict(X)).long().to(features.device)
 
 
+class TorchClassifier(nn.Module):
+    def __init__(self, in_features, hidden_sizes=(256, 128), num_classes=2):
+        super().__init__()
+        layers = []
+        prev_dim = in_features
+        for h in hidden_sizes:
+            layers.append(nn.Linear(prev_dim, h))
+            layers.append(nn.ReLU())
+            layers.append(nn.Dropout(0.3))
+            prev_dim = h
+        layers.append(nn.Linear(prev_dim, num_classes))
+        self.net = nn.Sequential(*layers)
+        self.is_fitted = True # Always "fitted" as it's initialized
+
+    def forward(self, x):
+        return self.net(x)
+
+    def fit(self, features, labels):
+        # No-op for API compatibility, training happens in client loop
+        pass
+
+    def predict_class(self, features):
+        self.eval()
+        with torch.no_grad():
+            logits = self.net(features)
+            return torch.argmax(logits, dim=1)
+
+
 def create_head(name: str, in_features: int = None, cfg: dict = None, device=None):
     cfg = cfg or {}
     name = name.lower()
 
-    if name in ("random_forest", "rf"):
+    if name == "torch_mlp":
+        return TorchClassifier(in_features=in_features).to(device)
+    elif name in ("random_forest", "rf"):
         return RandomForestHead(
             n_estimators=cfg.get("rf_n_estimators", 200),
             max_depth=cfg.get("rf_max_depth", None),

@@ -2,13 +2,14 @@
 import torch
 import torch.nn as nn
 from typing import Optional
-from .backbone import MobileNetV3Backbone  # ← Correct relative import
+from .backbone import MobileNetV3Backbone
 
 
 class MultimodalFLModel(nn.Module):
     """
-    Global shared feature extractor only.
-    Local classifier heads are attached per-client (RF, DT, MLP, etc.)
+    Global shared model.
+    If head is a torch.nn.Module, it is part of the global model (aggregated).
+    If head is sklearn, it is local only.
     """
     def __init__(self, config: dict):
         super().__init__()
@@ -18,27 +19,29 @@ class MultimodalFLModel(nn.Module):
 
         self.body = MobileNetV3Backbone(
             pretrained=model_cfg.get("pretrained", True),
-            freeze=model_cfg.get("freeze_body", True)  # ← Enforced from config
+            freeze=model_cfg.get("freeze_body", False)
         )
 
-        self.feature_dim = self.body.feature_dim  # 576
-        self.local_head = None  # Set by client
+        self.feature_dim = self.body.feature_dim
+        self.local_head = None
 
     def forward(self, x):
-        """Convenience: same as get_features()"""
-        return self.body(x)
+        features = self.body(x)
+        if self.local_head is not None and isinstance(self.local_head, nn.Module):
+            return self.local_head(features)
+        return features
 
     def get_features(self, x):
-        """Main method used during inference and head training"""
         return self.body(x)
 
     def set_local_head(self, head):
-        """Attach a local classifier (e.g. RandomForestHead)"""
         self.local_head = head
+        # If it's a torch module, register it so it's included in state_dict/parameters
+        if isinstance(head, nn.Module):
+            self.add_module("head", head)
 
     def get_gradient_params(self):
         """
-        Only backbone parameters are sent/received in FedAvg.
-        Local heads are private and never shared.
+        Returns parameters that require gradients.
         """
-        return list(self.body.parameters())
+        return [p for p in self.parameters() if p.requires_grad]
